@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  # Pada Pull Request, gunakan commit asli dari branch, bukan merge commit sementara.
+  COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+jobs:
+  quality:
+    name: Quality check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.COMMIT_SHA }}
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+      - name: Cek sintaks dan format file PHP
+        run: bash scripts/quality-check.sh
+
+  test:
+    name: Smoke test
+    needs: quality
+    runs-on: ubuntu-24.04
+    services:
+      database:
+        image: mariadb:10.11
+        env:
+          # Database sementara khusus CI, dihapus setelah job selesai.
+          MARIADB_ALLOW_EMPTY_ROOT_PASSWORD: '1'
+          MARIADB_DATABASE: careerpath
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.COMMIT_SHA }}
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: pdo_mysql
+      - name: Impor database
+        run: mysql -h 127.0.0.1 -u root careerpath < careerpath/database.sql
+      - name: Jalankan aplikasi
+        run: |
+          php -S 127.0.0.1:8080 -t careerpath > php.log 2>&1 &
+          curl -s -o /dev/null --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:8080/login.php
+      - name: Jalankan smoke test
+        run: bash tests/smoke-test.sh
+        env:
+          BASE_URL: http://127.0.0.1:8080
+      - name: Tampilkan log PHP jika gagal
+        if: failure()
+        run: cat php.log
+
+  build:
+    name: Build artifact
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.COMMIT_SHA }}
+      - name: Buat paket aplikasi dan metadata
+        run: |
+          mkdir -p dist
+          package="careerpath-${COMMIT_SHA::7}.tar.gz"
+          tar -czf "dist/$package" careerpath
+          cat > dist/build-info.json <<EOF
+          {
+            "package": "$package",
+            "commit": "$COMMIT_SHA",
+            "sha256": "$(sha256sum "dist/$package" | cut -d ' ' -f 1)",
+            "run_id": "$GITHUB_RUN_ID",
+            "run_url": "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID",
+            "built_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+          cat dist/build-info.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: careerpath-${{ env.COMMIT_SHA }}
+          path: dist/
+          if-no-files-found: error
